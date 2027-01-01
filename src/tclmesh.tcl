@@ -21,6 +21,7 @@ foreach file {
     tfhe.tcl
     release.tcl
     release_policy.tcl
+    license.tcl
 } {
     source [file join $::tclmesh::here $file]
 }
@@ -43,6 +44,7 @@ namespace eval ::tclmesh {
         certificate ::tclmesh::certificate
         range    ::tclmesh::range
         release  ::tclmesh::release
+        license  ::tclmesh::license
     }
 }
 
