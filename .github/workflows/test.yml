@@ -51,8 +51,8 @@ jobs:
       - name: Verify signed payments and licensed decryption
         run: |
           sudo apt-get update
-          sudo apt-get install -y tcl8.6 python3-cryptography
-          PATH="/usr/bin:$PATH" /usr/bin/python3 -B tests/test_license.py
+          sudo apt-get install -y tcl8.6 tcllib python3-cryptography
+          PATH="/usr/bin:$PATH" /usr/bin/python3 -B -m unittest discover -s tests -p 'test*license.py'
       - name: Replay the licensed decryption lifecycle in Quint
         run: |
           npm ci --ignore-scripts --no-audit --no-fund --prefix formal/quint

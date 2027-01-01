@@ -3,7 +3,7 @@
 namespace eval ::tclmesh::license {
     variable configuration {}
     variable driver [file normalize [file join [file dirname [info script]] .. backends license license.py]]
-    namespace export configure renew decrypt
+    namespace export configure renew renew-receipt decrypt
     namespace ensemble create
 }
 
@@ -51,6 +51,16 @@ proc ::tclmesh::license::renew {message signature} {
     if {$configuration eq ""} {_error CONFIGURATION}
     set input "[binary encode base64 $message]\n[binary encode base64 $signature]\n"
     return [_invoke renew $configuration [list [lindex $configuration 2]] $input]
+}
+
+proc ::tclmesh::license::renew-receipt {packet} {
+    if {[string length $packet] > 4096 ||
+        ![regexp {\A([A-Za-z0-9+/=]+)\n([A-Za-z0-9+/=]+)\n\Z} $packet -> message signature] ||
+        [catch {binary decode base64 -strict $message} message] ||
+        [catch {binary decode base64 -strict $signature} signature]} {
+        _error PAYMENT_FORMAT
+    }
+    return [renew $message $signature]
 }
 
 proc ::tclmesh::license::decrypt {license_id language_id actor request ciphertext} {

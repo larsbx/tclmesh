@@ -46,7 +46,8 @@ capability, and the active ancestor chain on each request.
 The trusted reconciliation service verifies full settlement under the invoice
 terms before signing. TclMesh verifies that service's Ed25519 signature.
 Processor events and bank records enter through the reconciliation service.
-A signed receipt is canonical JSON with the following fields.
+A signed receipt is canonical JSON with the following fields. For Stripe, see the
+[seller bridge and BizKit on-prem pilot](stripe-bizkit-pilot.md).
 
 | Fields | Meaning |
 | --- | --- |
