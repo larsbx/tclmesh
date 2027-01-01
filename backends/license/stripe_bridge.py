@@ -18,7 +18,7 @@ from wsgiref.simple_server import make_server
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from license import PAYMENT_FIELDS, PAYMENT_TYPE, payment_message
+from license import ARTIFACT_FIELDS, PAYMENT_FIELDS, Refused, payment_message
 
 
 STRIPE_API_VERSION = "2025-03-31.basil"
@@ -115,13 +115,20 @@ class Stripe:
 
 
 def checked_offer(invoice_id, terms):
-    if not stripe_id(invoice_id, "in") or not isinstance(terms, dict) or terms.keys() != OFFER_FIELDS:
+    if not stripe_id(invoice_id, "in") or not isinstance(terms, dict):
+        raise ValueError("invalid Stripe invoice binding")
+    payment_type = next((kind for kind, field in ARTIFACT_FIELDS.items()
+                         if terms.keys() == OFFER_FIELDS | {field}), None)
+    if payment_type is None:
         raise ValueError("invalid Stripe invoice binding")
     if not stripe_id(terms["customer"], "cus"):
         raise ValueError("invalid Stripe customer binding")
     receipt = {field: value for field, value in terms.items() if field != "customer"}
-    receipt.update(type=PAYMENT_TYPE, status="settled", payment_id="stripe:" + invoice_id)
-    return payment_message(receipt)
+    receipt.update(type=payment_type, status="settled", payment_id="stripe:" + invoice_id)
+    try:
+        return payment_message(receipt)
+    except Refused as exc:
+        raise ValueError("invalid Stripe invoice binding") from exc
 
 
 class ReceiptOutbox:

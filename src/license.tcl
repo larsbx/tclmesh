@@ -72,7 +72,7 @@ proc ::tclmesh::license::renew-receipt {packet} {
     return [renew $message $signature]
 }
 
-proc ::tclmesh::license::decrypt {license_id language_id actor request ciphertext} {
+proc ::tclmesh::license::decrypt {license_id language_id actor request ciphertext {format {}}} {
     variable configuration
     if {$configuration eq ""} {_error CONFIGURATION}
     _identifier $license_id
@@ -95,6 +95,11 @@ proc ::tclmesh::license::decrypt {license_id language_id actor request ciphertex
         if {$parent eq ""} {break}
         set language [::tclmesh::language describe $parent]
     }
-    set result [_invoke decrypt $configuration [list [lindex $configuration 3] $license_id $request] $input]
+    set arguments [list [lindex $configuration 3] $license_id $request]
+    if {$format ne ""} {
+        if {$format ni {source binary}} {_error REQUEST_FORMAT}
+        lappend arguments $format
+    }
+    set result [_invoke decrypt $configuration $arguments $input]
     return [binary decode base64 -strict $result]
 }
