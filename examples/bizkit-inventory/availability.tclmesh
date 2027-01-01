@@ -1,0 +1,11 @@
+application bizkit-inventory-pilot 1
+
+action Inventory::availability {
+    capability inventory:read
+    authorize [list permit-if [all \
+        [eq [field merchant] [request merchant]] \
+        [eq [field item] [request item]] \
+        [eq [field unit] [request unit]] \
+        [eq [field location] [request location]]]]
+    validate [assert [gte [field available] [request quantity]]]
+}
