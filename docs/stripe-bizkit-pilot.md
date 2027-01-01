@@ -5,6 +5,8 @@ language on the buyer's host. The seller gets Stripe payment evidence and signs
 a license receipt. The buyer imports the signed receipt and opens the language
 locally. The buyer needs the seller's verification key, the product key, and
 the sealed language. Inventory records and the buyer's use ledger stay local.
+For an offline Raspberry Pi with TPM-backed rollback protection and a
+battery-backed deadline clock, see the [air-gapped appliance pilot](airgapped-bizkit-pilot.md).
 
 The pilot checks whether a requested quantity fits unreserved stock at one
 merchant, item, unit and location. The example projects a read-only snapshot

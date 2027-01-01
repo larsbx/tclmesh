@@ -51,7 +51,8 @@ jobs:
       - name: Verify signed payments and licensed decryption
         run: |
           sudo apt-get update
-          sudo apt-get install -y tcl8.6 tcllib python3-cryptography
+          sudo apt-get install -y tcl8.6 tcllib python3-cryptography swtpm tpm2-tools libtss2-tcti-swtpm0t64
+          command -v swtpm tpm2_nvdefine
           PATH="/usr/bin:$PATH" /usr/bin/python3 -B -m unittest discover -s tests -p 'test*license.py'
       - name: Replay the licensed decryption lifecycle in Quint
         run: |

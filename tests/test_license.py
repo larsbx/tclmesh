@@ -1,8 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,9 +12,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("license_backend", ROOT / "backends/license/license.py")
-backend = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(backend)
+sys.path.insert(0, str(ROOT / "backends/license"))
+import license as backend
 
 
 class LicenseTest(unittest.TestCase):

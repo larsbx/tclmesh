@@ -20,7 +20,8 @@ proc ::tclmesh::license::_identifier {value} {
 proc ::tclmesh::license::_invoke {command settings arguments {input {}}} {
     variable driver
     if {[catch {
-        exec -keepnewline python3 $driver $command {*}[lrange $settings 0 1] {*}$arguments << $input
+        exec -keepnewline python3 -B $driver $command {*}[lrange $settings 0 1] \
+            {*}[lindex $settings 4] {*}$arguments << $input
     } response]} {
         _error SERVICE_UNAVAILABLE
     }
@@ -33,14 +34,22 @@ proc ::tclmesh::license::_invoke {command settings arguments {input {}}} {
     _error SERVICE_UNAVAILABLE
 }
 
-proc ::tclmesh::license::configure {database deployment payment_public_key product_key} {
+proc ::tclmesh::license::configure {database deployment payment_public_key product_key {device {}}} {
     variable configuration
     _identifier $deployment
     if {$database eq "" || $payment_public_key eq "" || $product_key eq ""} {
         _error CONFIGURATION
     }
+    if {$device ne ""} {
+        if {[llength $device] != 3} {_error CONFIGURATION}
+        lassign $device rtc index credentials
+        if {![regexp {\A/dev/rtc[0-9]+\Z} $rtc] || ![regexp {\A0x01[0-9a-f]{6}\Z} $index]} {
+            _error CONFIGURATION
+        }
+        set device [list --device $rtc $index [file normalize $credentials]]
+    }
     set settings [list [file normalize $database] $deployment \
-        [file normalize $payment_public_key] [file normalize $product_key]]
+        [file normalize $payment_public_key] [file normalize $product_key] $device]
     _invoke init $settings {}
     set configuration $settings
     return
