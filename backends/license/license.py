@@ -21,10 +21,12 @@ from appliance import ClockUnavailable, HardwareUnavailable, NvAnchor, rtc_secon
 
 PAYMENT_TYPE = "tclmesh.payment.v1"
 RELEASE_PAYMENT_TYPE = "tclmesh.payment.v2"
+ASSESSMENT_TYPE = "tclmesh.assessment.v1"
 PRODUCT_AAD = b"tclmesh.product.v1"
 SCOPE = ("deployment", "license_id", "language_id", "holder")
 ARTIFACT_FIELDS = {PAYMENT_TYPE: "artifact_sha256", RELEASE_PAYMENT_TYPE: "artifacts"}
 ARTIFACT_FORMATS = {"source", "binary"}
+ASSESSMENT_FIELDS = set(SCOPE) | {"type", "artifact_sha256", "expires_at"}
 PAYMENT_FIELDS = set(SCOPE) | {
     "type", "payment_id", "status", "amount_minor", "currency",
     "generation", "expires_at", "use_limit",
@@ -69,6 +71,15 @@ def payment_message(receipt):
     if not all(positive(receipt[field]) for field in ("amount_minor", "generation", "expires_at", "use_limit")):
         raise Refused("PAYMENT_FORMAT")
     return json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def assessment_message(grant):
+    if (not isinstance(grant, dict) or grant.keys() != ASSESSMENT_FIELDS
+            or grant["type"] != ASSESSMENT_TYPE
+            or not all(identifier(grant[field]) for field in SCOPE)
+            or not sha256_digest(grant["artifact_sha256"]) or not positive(grant["expires_at"])):
+        raise Refused("ASSESSMENT_FORMAT")
+    return json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def seal(key, plaintext):
@@ -184,21 +195,40 @@ class Ledger:
             raise Refused(error)
         return result
 
-    def renew(self, encoded_receipt, signature, public_key):
+    def _verified(self, encoded, signature, public_key, canonicalize, error_prefix):
         try:
-            receipt = json.loads(encoded_receipt)
+            receipt = json.loads(encoded)
         except (ValueError, UnicodeError) as exc:
-            raise Refused("PAYMENT_FORMAT") from exc
-        message = payment_message(receipt)
-        if message != encoded_receipt:
-            raise Refused("PAYMENT_FORMAT")
+            raise Refused(error_prefix + "_FORMAT") from exc
+        message = canonicalize(receipt)
+        if message != encoded:
+            raise Refused(error_prefix + "_FORMAT")
         try:
             Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
         except (ValueError, InvalidSignature) as exc:
-            raise Refused("PAYMENT_SIGNATURE") from exc
+            raise Refused(error_prefix + "_SIGNATURE") from exc
         if receipt["deployment"] != self.deployment:
             raise Refused("DEPLOYMENT")
-        return self._transact(self._renew, receipt, message.decode("ascii"))
+        return receipt
+
+    def renew(self, encoded_receipt, signature, public_key):
+        receipt = self._verified(encoded_receipt, signature, public_key, payment_message, "PAYMENT")
+        return self._transact(self._renew, receipt, encoded_receipt.decode("ascii"))
+
+    def issue_assessment(self, encoded, signature, school_public_key):
+        grant = self._verified(encoded, signature, school_public_key, assessment_message, "ASSESSMENT")
+        return self._transact(self._issue_assessment, grant, encoded.decode("ascii"))
+
+    @staticmethod
+    def _issue_assessment(db, now, grant, message):
+        license_id = grant["license_id"]
+        row = db.execute("SELECT receipt FROM grants WHERE id = ?", (license_id,)).fetchone()
+        if row is not None:
+            return ("duplicate", None) if row[0] == message else (None, "LICENSE_SCOPE")
+        if now >= grant["expires_at"]:
+            return None, "EXPIRED"
+        db.execute("INSERT INTO grants VALUES (?, ?, 1)", (license_id, message))
+        return "issued", None
 
     @staticmethod
     def _renew(db, now, receipt, message):
@@ -226,11 +256,13 @@ class Ledger:
         return "renewed", None
 
     @staticmethod
-    def _claim(db, now, license_id, request, artifact, lineage, artifact_format):
+    def _claim(db, now, license_id, request, artifact, lineage, artifact_format, assessment):
         row = db.execute("SELECT receipt, remaining FROM grants WHERE id = ?", (license_id,)).fetchone()
         if row is None:
             return None, "UNLICENSED"
         grant, remaining = json.loads(row[0]), row[1]
+        if (grant["type"] == ASSESSMENT_TYPE) != assessment:
+            return None, "LICENSE_SCOPE"
         if artifact_format is None:
             expected = grant.get("artifact_sha256")
         else:
@@ -247,23 +279,23 @@ class Ledger:
             return None, "EXHAUSTED"
         db.execute("INSERT INTO uses VALUES (?, ?)", (license_id, request))
         db.execute("UPDATE grants SET remaining = remaining - 1 WHERE id = ?", (license_id,))
-        return grant["generation"], None
+        return grant.get("generation", 1), None
 
     @staticmethod
     def _release(db, now, license_id, generation):
         grant = json.loads(db.execute("SELECT receipt FROM grants WHERE id = ?", (license_id,)).fetchone()[0])
         if now >= grant["expires_at"]:
             return None, "EXPIRED"
-        if generation != grant["generation"]:
+        if generation != grant.get("generation", 1):
             return None, "GENERATION"
         return (now, grant["expires_at"]), None
 
-    def decrypt(self, license_id, request, ciphertext, lineage, key, artifact_format=None):
+    def decrypt(self, license_id, request, ciphertext, lineage, key, artifact_format=None, *, assessment=False):
         if (not identifier(license_id) or not identifier(request)
-                or (artifact_format is not None and artifact_format not in ARTIFACT_FORMATS)):
+                or (artifact_format is not None and (assessment or artifact_format not in ARTIFACT_FORMATS))):
             raise Refused("REQUEST_FORMAT")
         digest = hashlib.sha256(ciphertext).hexdigest()
-        generation = self._transact(self._claim, license_id, request, digest, lineage, artifact_format)
+        generation = self._transact(self._claim, license_id, request, digest, lineage, artifact_format, assessment)
         # The charge is committed before invoking the key service. A failed or
         # interrupted attempt never refunds it or makes its request retryable.
         try:
@@ -295,10 +327,11 @@ def serve(args):
         ledger.initialize()
         return "ready"
     lines = sys.stdin.buffer.read().splitlines()
-    if command == "renew":
+    if command in ("renew", "issue-assessment"):
         (message, signature) = (base64.b64decode(line, validate=True) for line in lines)
-        return ledger.renew(message, signature, Path(argv[0]).read_bytes())
-    if command == "decrypt":
+        issue = ledger.issue_assessment if command == "issue-assessment" else ledger.renew
+        return issue(message, signature, Path(argv[0]).read_bytes())
+    if command in ("decrypt", "decrypt-assessment"):
         ciphertext = base64.b64decode(lines[0], validate=True)
         lineage = [tuple(base64.b64decode(field, validate=True).decode("utf-8")
                          for field in line.split(b" ")) for line in lines[1:]]
@@ -306,7 +339,7 @@ def serve(args):
             raise Refused("REQUEST_FORMAT")
         key, license_id, request, *artifact_format = argv
         plaintext = ledger.decrypt(license_id, request, ciphertext, lineage, Path(key).read_bytes(),
-                                   *artifact_format)
+                                   *artifact_format, assessment=command == "decrypt-assessment")
         return base64.b64encode(plaintext).decode("ascii")
     raise Refused("REQUEST_FORMAT")
 

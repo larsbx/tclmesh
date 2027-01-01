@@ -74,6 +74,36 @@ class LicenseTest(unittest.TestCase):
         with self.assertRaisesRegex(backend.Refused, "EXHAUSTED"):
             self.decrypt("fourth")
 
+    def test_school_grant_is_single_use_and_separate_from_payment(self):
+        fields = dict(type=backend.ASSESSMENT_TYPE, deployment="site1", license_id="tool",
+                      holder="buyer", language_id="language:1", expires_at=10,
+                      artifact_sha256=hashlib.sha256(self.cipher).hexdigest())
+        message = backend.assessment_message(fields)
+        with self.assertRaisesRegex(backend.Refused, "ASSESSMENT_SIGNATURE"):
+            self.ledger.issue_assessment(message, bytes(64), self.public)
+        with self.assertRaisesRegex(backend.Refused, "ASSESSMENT_FORMAT"):
+            payment, signature = self.payment()
+            self.ledger.issue_assessment(payment, signature, self.public)
+        self.assertEqual(self.ledger.issue_assessment(message, self.signer.sign(message), self.public), "issued")
+        with self.assertRaisesRegex(backend.Refused, "LICENSE_SCOPE"):
+            self.renew()
+        with self.assertRaisesRegex(backend.Refused, "LICENSE_SCOPE"):
+            self.decrypt("paid-path")
+        with self.assertRaisesRegex(backend.Refused, "LICENSE_SCOPE"):
+            self.ledger.decrypt("tool", "foreign", self.cipher, [("language:1", "other")],
+                                self.key, assessment=True)
+        self.assertEqual(self.ledger.decrypt("tool", "first", self.cipher, self.lineage,
+                                             self.key, assessment=True), self.plain)
+        self.assertEqual(self.ledger.issue_assessment(message, self.signer.sign(message), self.public), "duplicate")
+        with self.assertRaisesRegex(backend.Refused, "EXHAUSTED"):
+            self.ledger.decrypt("tool", "another", self.cipher, self.lineage, self.key, assessment=True)
+
+        second = backend.assessment_message(fields | {"license_id": "makeup"})
+        self.assertEqual(self.ledger.issue_assessment(second, self.signer.sign(second), self.public), "issued")
+        self.now = 10
+        with self.assertRaisesRegex(backend.Refused, "EXPIRED"):
+            self.ledger.decrypt("makeup", "late", self.cipher, self.lineage, self.key, assessment=True)
+
     def test_concurrent_claim_entitlement_and_no_refund(self):
         self.renew(use_limit=3)
         with self.assertRaisesRegex(backend.Refused, "LICENSE_SCOPE"):
