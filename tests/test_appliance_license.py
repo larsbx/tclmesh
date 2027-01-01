@@ -100,6 +100,11 @@ class ApplianceLicenseTest(unittest.TestCase):
         self.buyer = self.root / "buyer"
         self.hardware = self.root / "hardware"
         self.credentials = self.root / "secrets"
+        self.runtime = self.root / "runtime"
+        example = ROOT / "examples/bizkit-inventory"
+        subprocess.run(["sh", example / "stage-appliance.sh", self.runtime], check=True)
+        self.assertFalse((self.runtime / "examples/bizkit-inventory/availability.tclmesh").exists())
+        self.assertFalse((self.runtime / "backends/license/stripe_bridge.py").exists())
         for directory in (self.buyer, self.hardware, self.credentials):
             directory.mkdir()
         self.database = self.buyer / "licenses.sqlite"
@@ -109,7 +114,7 @@ class ApplianceLicenseTest(unittest.TestCase):
         (self.hardware / "nv").write_bytes(seed)
         self.set_clock(NOW)
         self.env = dict(os.environ, PILOT_HARDWARE=str(self.hardware),
-                        PILOT_BACKEND=str(ROOT / "backends/license"))
+                        PILOT_BACKEND=str(self.runtime / "backends/license"))
 
         self.driver = self.root / "driver.py"
         self.driver.write_text(DEVICE_FIXTURE)
@@ -120,7 +125,6 @@ class ApplianceLicenseTest(unittest.TestCase):
         (self.credentials / "payment.pub").write_bytes(signer.public_key().public_bytes_raw())
         key = AESGCM.generate_key(bit_length=256)
         (self.credentials / "product.key").write_bytes(key)
-        example = ROOT / "examples/bizkit-inventory"
         ciphertext = seal(key, (example / "availability.tclmesh").read_bytes())
         (self.buyer / "inventory.sealed").write_bytes(ciphertext)
         self.snapshot = self.buyer / "stock.tcldict"
@@ -155,7 +159,7 @@ class ApplianceLicenseTest(unittest.TestCase):
         (self.hardware / "utc").write_text(str(value))
 
     def pilot(self, *args, error=None, interruption=""):
-        command = ["tclsh", self.cli, ROOT, self.driver, self.buyer, "--airgap",
+        command = ["tclsh", self.cli, self.runtime, self.driver, self.buyer, "--airgap",
                    self.deployment, self.credentials, "/dev/rtc1", "0x0154434d", *args]
         run = subprocess.run(command, capture_output=True, text=True, timeout=10,
                              env=dict(self.env, PILOT_INTERRUPTION=interruption))

@@ -21,11 +21,16 @@ provisioning and the device tree are specific to the selected carrier and image.
 The customer provisions the signed boot image, controls the console and
 physical custody, and restricts time setting, TPM ownership, and filesystem
 access to trusted operators. Use a customer-approved, integrity-verified image
-containing this checked-out TclMesh revision, Tcl 8.6, Tcllib, Python 3,
+containing the staged TclMesh runtime, Tcl 8.6, Tcllib, Python 3,
 `python3-cryptography`, `tpm2-tools`, and the RTC tooling. Prepare the image
 before bringing it into the isolated environment. Keep shell history, core
 dumps and swap from retaining credentials or plaintext. For a deployment bound
 to one unit, give it a fresh deployment ID and a dedicated product key.
+
+Build the runtime tree from the reviewed checkout with
+`sh examples/bizkit-inventory/stage-appliance.sh /path/to/new-stage` and add it
+to the signed image at `/opt/tclmesh`. The staging command copies the buyer
+runtime and excludes the plaintext workflow, Stripe bridge, and test fixtures.
 
 The credential directory is separate from restorable buyer storage. Load it
 from customer-controlled custody into a private runtime location such as
@@ -85,7 +90,7 @@ seller uses the deployment ID below, the language ID printed at initialization,
 file for every invoice binding. Keep the sealed bytes fixed across renewals.
 
 From the trusted image, set `rtc` to the provisioned RTC, `deployment` to the
-ID assigned to this unit, and `repo` to the installed TclMesh checkout. The
+ID assigned to this unit, and `repo` to the installed runtime tree. The
 systemd transient unit provides a second network boundary and a restrictive
 file creation mask.
 
