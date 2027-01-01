@@ -70,6 +70,12 @@ and cryptographic
 confidentiality remain application/backend obligations. The bundled backend executes plaintext. See the [roadmap](docs/roadmap.md)
 and [security boundaries](SECURITY.md) before integrating it.
 
+## Licensed product decryption
+
+The optional licensed-product backend opens encrypted deliverables under
+payment-backed, holder-scoped licenses. It spends use slots durably and checks
+deadlines at decryption. See [licensed products](docs/licensed-products.md).
+
 ## Install
 
 Requirements:

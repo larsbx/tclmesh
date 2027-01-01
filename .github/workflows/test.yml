@@ -41,6 +41,24 @@ jobs:
       - name: Run release self-check
         run: tclsh tools/release_check.tcl
 
+  licensed-products:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify signed payments and licensed decryption
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 python3-cryptography
+          PATH="/usr/bin:$PATH" /usr/bin/python3 -B tests/test_license.py
+      - name: Replay the licensed decryption lifecycle in Quint
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix formal/quint
+          formal/quint/node_modules/.bin/quint test formal/quint/license.qnt
+          formal/quint/node_modules/.bin/quint run formal/quint/license.qnt --invariant=safe --max-samples=2000 --max-steps=30 --verbosity=1
+
   q45-ceremony:
     runs-on: ubuntu-latest
     steps:
