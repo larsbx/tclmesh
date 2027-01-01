@@ -1,5 +1,7 @@
+import base64
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -65,8 +67,8 @@ class Anchor:
             os.kill(os.getpid(), signal.SIGKILL)
 
 class Ledger(backend.Ledger):
-    def _transact(self, operation, *args):
-        result = super()._transact(operation, *args)
+    def _transact(self, operation, *args, **kwargs):
+        result = super()._transact(operation, *args, **kwargs)
         if interruption == "after-claim" and operation == self._claim:
             os.kill(os.getpid(), signal.SIGKILL)
         return result
@@ -105,6 +107,7 @@ class ApplianceLicenseTest(unittest.TestCase):
         subprocess.run(["sh", example / "stage-appliance.sh", self.runtime], check=True)
         self.assertFalse((self.runtime / "examples/bizkit-inventory/availability.tclmesh").exists())
         self.assertFalse((self.runtime / "backends/license/stripe_bridge.py").exists())
+        self.assertFalse((self.runtime / "examples/bizkit-inventory/compile-inventory.tcl").exists())
         for directory in (self.buyer, self.hardware, self.credentials):
             directory.mkdir()
         self.database = self.buyer / "licenses.sqlite"
@@ -126,7 +129,13 @@ class ApplianceLicenseTest(unittest.TestCase):
         key = AESGCM.generate_key(bit_length=256)
         (self.credentials / "product.key").write_bytes(key)
         ciphertext = seal(key, (example / "availability.tclmesh").read_bytes())
-        (self.buyer / "inventory.sealed").write_bytes(ciphertext)
+        compiled = subprocess.check_output(["tclsh", example / "compile-inventory.tcl",
+                                            example / "availability.tclmesh"])
+        binary = seal(key, compiled)
+        self.sealed_source = self.buyer / "inventory.sealed"
+        self.sealed_binary = self.buyer / "inventory-binary.sealed"
+        self.sealed_source.write_bytes(ciphertext)
+        self.sealed_binary.write_bytes(binary)
         self.snapshot = self.buyer / "stock.tcldict"
         self.stock = (example / "stock.tcldict").read_bytes()
         self.snapshot.write_bytes(self.stock)
@@ -134,12 +143,16 @@ class ApplianceLicenseTest(unittest.TestCase):
         language = self.pilot("initialize")
         binding = {
             "deployment": self.deployment, "language_id": language,
-            "artifact_sha256": hashlib.sha256(ciphertext).hexdigest(),
+            "artifacts": {"source": hashlib.sha256(ciphertext).hexdigest(),
+                          "binary": hashlib.sha256(binary).hexdigest()},
         }
         terms = {
             FIRST: fixture(expires_at=NOW + 10) | binding,
             SECOND: fixture(generation=2, expires_at=NOW + 30, uses=2) | binding,
         }
+        for offer in terms.values():
+            del offer["artifact_sha256"]
+        self.signer = signer
         stripe = StripeFixtures()
         stripe.add(FIRST)
         stripe.add(SECOND)
@@ -171,9 +184,34 @@ class ApplianceLicenseTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout.strip()
 
-    def check(self, request, **options):
+    def check(self, request, format="source", **options):
         return self.pilot("check", request, "north-coop", "flour", "kg", "dock", "7",
-                          self.snapshot, **options)
+                          self.snapshot, *([format] if format else []), **options)
+
+    def test_swapped_artifacts_and_legacy_entry_point_cannot_spend_paired_grant(self):
+        self.pilot("renew", self.receipts[FIRST])
+        source = self.sealed_source.read_bytes()
+        self.sealed_source.write_bytes(self.sealed_binary.read_bytes())
+        self.check("shared", error="LICENSE_SCOPE")
+        self.sealed_source.write_bytes(source)
+        self.check("shared", format=None, error="LICENSE_SCOPE")
+        self.assertEqual(self.check("shared", format="binary"), "7")
+        self.check("shared", error="REQUEST_REPLAY")
+        self.check("next", error="EXHAUSTED")
+
+    def test_renewal_rejects_manifest_tampering_and_artifact_rebinding(self):
+        self.pilot("renew", self.receipts[FIRST])
+        original_message, original_signature = self.receipts[SECOND].read_bytes().splitlines()
+        fields = json.loads(base64.b64decode(original_message))
+        changed = self.root / "changed-artifacts.receipt"
+        fields["artifacts"]["binary"] = hashlib.sha256(b"a different sealed binary").hexdigest()
+        message = payment_message(fields)
+        changed.write_bytes(base64.b64encode(message) + b"\n" + original_signature + b"\n")
+        self.pilot("renew", changed, error="PAYMENT_SIGNATURE")
+        changed.write_bytes(base64.b64encode(message) + b"\n"
+                            + base64.b64encode(self.signer.sign(message)) + b"\n")
+        self.pilot("renew", changed, error="LICENSE_SCOPE")
+        self.assertEqual(self.pilot("renew", self.receipts[SECOND]), "renewed")
 
     def test_restored_missing_and_edited_ledger_refuse_without_consuming_another_use(self):
         self.assertEqual(self.pilot("renew", self.receipts[FIRST]), "renewed")
@@ -191,13 +229,13 @@ class ApplianceLicenseTest(unittest.TestCase):
         self.check("edited", error="LEDGER_ANCHOR")
         self.assertEqual((self.hardware / "nv").read_bytes(), nv)
         self.database.write_bytes(current)
-        self.check("next", error="EXHAUSTED")
+        self.check("next", format="binary", error="EXHAUSTED")
         self.assertEqual(self.snapshot.read_bytes(), self.stock)
 
     def test_power_loss_after_committed_claim_keeps_request_and_slot_spent(self):
         self.pilot("renew", self.receipts[FIRST])
         self.check("cut", interruption="after-claim", error="SERVICE_UNAVAILABLE")
-        self.check("cut", error="REQUEST_REPLAY")
+        self.check("cut", format="binary", error="REQUEST_REPLAY")
         self.assertEqual(self.pilot("renew", self.receipts[FIRST]), "duplicate")
         self.check("next", error="EXHAUSTED")
 
@@ -219,7 +257,8 @@ class ApplianceLicenseTest(unittest.TestCase):
         self.set_clock("invalid")
         self.check("invalid", error="CLOCK")
         self.set_clock(NOW + 10)
-        self.check("deadline", error="EXPIRED")
+        self.check("deadline-source", error="EXPIRED")
+        self.check("deadline-binary", format="binary", error="EXPIRED")
         self.set_clock(NOW + 9)
         self.check("clock-set-back", error="CLOCK")
         self.set_clock(NOW + 11)
@@ -230,7 +269,7 @@ class ApplianceLicenseTest(unittest.TestCase):
         self.assertEqual(self.pilot("renew", self.receipts[SECOND]), "renewed")
         self.assertEqual(self.check("new-1"), "7")
         self.assertEqual(self.pilot("renew", self.receipts[SECOND]), "duplicate")
-        self.assertEqual(self.check("new-2"), "7")
+        self.assertEqual(self.check("new-2", format="binary"), "7")
         self.check("no-refill", error="EXHAUSTED")
 
 

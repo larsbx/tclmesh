@@ -15,4 +15,5 @@ cp -- "$repo/pkgIndex.tcl" "$repo/LICENSE" "$destination/"
 cp -R -- "$repo/src" "$destination/"
 cp -- "$repo/backends/license/license.py" "$repo/backends/license/appliance.py" \
     "$destination/backends/license/"
-cp -- "$repo/examples/bizkit-inventory/on-prem.tcl" "$destination/examples/bizkit-inventory/"
+cp -- "$repo/examples/bizkit-inventory/on-prem.tcl" "$repo/examples/bizkit-inventory/inventory-ir.tcl" \
+    "$destination/examples/bizkit-inventory/"

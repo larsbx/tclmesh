@@ -80,14 +80,29 @@ boots. Keep this TPM index on this unit for the lifetime of the deployment.
 Initialization consumes the enrolled starting value. An absent ledger after
 commissioning is a fault and cannot start over under the same index.
 
-Use the existing seller-side sealing procedure. Put only the resulting
-`inventory.sealed` file, the synthetic `stock.tcldict` snapshot, and signed
-receipt packets into the buyer's approved transfer path. Keep plaintext
-language source on the seller/build side. Disable general-purpose media
-mounting on the buyer and use the customer's approved import process. The
-seller uses the deployment ID below, the language ID printed at initialization,
-`buyer:inventory`, `inventory-availability`, and the SHA-256 of the sealed
-file for every invoice binding. Keep the sealed bytes fixed across renewals.
+Build both representations from the same workflow source on the seller side.
+The binary contains the precompiled TclMesh manifest in a versioned binary
+frame. The buyer validates the frame and loads the manifest as data.
+
+```sh
+repo=/path/to/tclmesh
+example="$repo/examples/bizkit-inventory"
+umask 077
+tclsh "$example/compile-inventory.tcl" "$example/availability.tclmesh" > inventory.bin
+python3 "$repo/backends/license/license.py" seal product.key "$example/availability.tclmesh" > inventory.sealed
+python3 "$repo/backends/license/license.py" seal product.key inventory.bin > inventory-binary.sealed
+sha256sum inventory.sealed inventory-binary.sealed
+```
+
+Put only both sealed files, the synthetic `stock.tcldict` snapshot, and signed
+receipt packets into the buyer's approved transfer path. Keep the plaintext
+source and compiled manifest on the seller/build side. Disable general-purpose
+media mounting on the buyer and use the customer's approved import process.
+Each Stripe invoice offer uses the deployment ID below, the language ID printed
+at initialization, `buyer:inventory`, and `inventory-availability`. Set the
+`artifacts` object to the two sealed SHA-256 digests, keyed by `source` and
+`binary`. The bridge signs one v2 receipt with both digests, the deadline and
+the use budget. Keep both sealed files fixed across renewals.
 
 From the trusted image, set `rtc` to the provisioned RTC, `deployment` to the
 ID assigned to this unit, and `repo` to the installed runtime tree. The
@@ -107,9 +122,9 @@ run_pilot() {
 }
 run_pilot initialize
 run_pilot renew "$state/initial.receipt"
-run_pilot check check-1 north-coop flour kg dock 7 "$state/stock.tcldict"
+run_pilot check check-1 north-coop flour kg dock 7 "$state/stock.tcldict" source
 run_pilot renew "$state/second.receipt"
-run_pilot check check-2 north-coop flour kg dock 7 "$state/stock.tcldict"
+run_pilot check check-2 north-coop flour kg dock 7 "$state/stock.tcldict" binary
 ```
 
 ## Acceptance and recovery
@@ -124,7 +139,9 @@ and use even if the unit loses power before returning a result.
 
 Run `python3 -B -m unittest discover -s tests -p 'test*license.py' -v`. CI
 simulates Stripe events and uses real signed receipts and ciphertext. The
-appliance suite restores, deletes, and edits SQLite state and sends SIGKILL
+appliance suite runs both formats against the same deadline and budget,
+checks format substitution and cross-format request replay, restores, deletes,
+and edits SQLite state, and sends SIGKILL
 to the backend before TPM advance, after TPM advance and before SQLite commit,
 and after the use commit. It also runs the TPM commands against swtpm and
 checks the Linux RTC interface with deterministic time and fault inputs.
@@ -132,8 +149,9 @@ checks the Linux RTC interface with deterministic time and fault inputs.
 The physical commissioning checks are separate. Record the module SKU, carrier,
 TPM, RTC, image digest, and console outputs. With the radios and network ports
 absent, confirm that a restored buyer disk is refused by the original TPM,
-that a cold power cut cannot restore a committed use, that a powered-off unit
-boots after the RTC deadline and refuses the old grant, and that a valid signed
-renewal works while a damaged receipt or exact duplicate adds no uses. Verify
+that a cold power cut cannot restore a committed use, and that a powered-off
+unit boots after the RTC deadline and refuses both formats. With a one-use
+grant, confirm that using either format exhausts the other. Confirm that a valid
+signed renewal works and that a damaged receipt or exact duplicate adds no uses. Verify
 battery-fault rejection and apply the customer's approved media retention or
 sanitization procedure when the pilot ends.

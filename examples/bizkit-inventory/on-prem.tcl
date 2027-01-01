@@ -2,6 +2,7 @@
 set root [file dirname [file dirname [file dirname [file normalize [info script]]]]]
 lappend auto_path $root
 package require tclmesh
+source [file join [file dirname [file normalize [info script]]] inventory-ir.tcl]
 
 proc read_bytes {path {limit -1}} {
     set stream [open $path rb]
@@ -59,10 +60,12 @@ proc pilot {state operation args} {
             return [tclmesh license renew-receipt [read_bytes [lindex $args 0] 4097]]
         }
         check {
-            if {[llength $args] != 7} {
-                error "check requires request ID, merchant, item, unit, location, quantity and snapshot"
+            set argc [llength $args]
+            if {$argc ni {7 8}} {
+                error "check requires request ID, merchant, item, unit, location, quantity, snapshot and optional format"
             }
-            lassign $args request merchant item unit location quantity path
+            lassign $args request merchant item unit location quantity path format
+            if {$argc == 8 && $format ni {source binary}} {error "expected source or binary format"}
             set snapshot [encoding convertfrom utf-8 [read_bytes $path]]
             if {[lsort [dict keys $snapshot]] ne {held item location merchant on_hand unit}} {
                 error "invalid BizKit inventory snapshot"
@@ -77,9 +80,16 @@ proc pilot {state operation args} {
             if {$held > $on_hand || $quantity == 0} {error "invalid inventory quantity"}
             dict set snapshot available [expr {$on_hand - $held}]
             set ::snapshot $snapshot
-            set sealed [read_bytes [file join $state inventory.sealed]]
-            set source [tclmesh license decrypt $product $language $actor $request $sealed]
-            set manifest [tclmesh manifest install [tclmesh compiler compile [encoding convertfrom utf-8 $source]]]
+            set artifact inventory.sealed
+            if {$format eq "binary"} {set artifact inventory-binary.sealed}
+            set sealed [read_bytes [file join $state $artifact]]
+            set plaintext [tclmesh license decrypt $product $language $actor $request $sealed $format]
+            if {$format eq "binary"} {
+                set compiled [::inventory_ir::decode $plaintext]
+            } else {
+                set compiled [tclmesh compiler compile [encoding convertfrom utf-8 $plaintext]]
+            }
+            set manifest [tclmesh manifest install $compiled]
             set digest [dict get $manifest manifest_hash]
             tclmesh manifest activate bizkit-inventory-pilot 1 $digest
             set result [tclmesh action run $language bizkit-inventory-pilot $action stock_snapshot \

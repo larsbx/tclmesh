@@ -4,7 +4,8 @@ A TclMesh language can hold a capability to decrypt a seller's encrypted languag
 package or other deliverable. Every decryption uses one slot in the current paid
 generation. The deadline and the remaining slots both apply. Descendants of the
 licensed language share the same slots and deadline. A one-shot grant has
-`use_limit = 1`.
+`use_limit = 1`. A paid release can offer encrypted source and a compiled binary
+under one signed manifest. Either format spends a slot from the same grant.
 
 ## Deployment and packaging
 
@@ -21,7 +22,7 @@ Seal a product with the raw AES key using
 The format is a 12-byte random nonce followed by AES-GCM ciphertext and tag,
 with the associated data `tclmesh.product.v1`. Use a dedicated product key and
 keep it inside the trusted deployment. The receipt binds the SHA-256 digest
-of the entire sealed file. These keys and rights are for the seller's product.
+of each entire sealed file. These keys and rights are for the seller's product.
 Customer data and its release permissions stay under the customer's authority.
 
 Start the trusted adapter with an independently provisioned raw 32-byte Ed25519
@@ -56,8 +57,22 @@ A signed receipt is canonical JSON with the following fields. For Stripe, see th
 | `payment_id`, `amount_minor`, `currency` | Unique settlement ID, positive amount in minor units, three-letter uppercase currency |
 | `generation`, `expires_at`, `use_limit` | Positive integers for the paid generation, exclusive UTC Unix deadline and granted number of uses |
 
-The signature covers the exact ASCII bytes with keys sorted, separators
-`,` and `:`, and no trailing newline. The signature argument is the 64 raw
+For two formats, issue `tclmesh.payment.v2`. This signed receipt also serves as
+the release manifest for the paid generation. Replace `artifact_sha256` with
+`artifacts`, an object containing exactly `source` and `binary`. Each value is
+a distinct lowercase SHA-256 digest of the corresponding sealed file. The
+deadline, use budget and request history apply across both files. Both hashes
+and the receipt version must match on renewal. Existing single-file grants and
+receipts continue to use v1.
+
+For a v2 grant, supply `source` or `binary` after the sealed bytes when calling
+`tclmesh license decrypt`. The service checks the ciphertext against the signed
+hash for that format before spending a slot. Request IDs are unique per license
+across formats and generations. Compile or interpret decrypted bytes only
+inside the trusted adapter. The license gate charges decryption attempts.
+
+The signature covers the exact ASCII bytes with keys sorted at every level,
+separators `,` and `:`, and no trailing newline. The signature argument is the 64 raw
 bytes. Start at generation one. A distinct verified payment can advance the
 generation by one, extend the deadline, and replace the use budget. Replaying
 the exact receipt acknowledges the prior settlement without refilling any

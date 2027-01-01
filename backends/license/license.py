@@ -20,8 +20,11 @@ from appliance import ClockUnavailable, HardwareUnavailable, NvAnchor, rtc_secon
 
 
 PAYMENT_TYPE = "tclmesh.payment.v1"
+RELEASE_PAYMENT_TYPE = "tclmesh.payment.v2"
 PRODUCT_AAD = b"tclmesh.product.v1"
-SCOPE = ("deployment", "license_id", "language_id", "holder", "artifact_sha256")
+SCOPE = ("deployment", "license_id", "language_id", "holder")
+ARTIFACT_FIELDS = {PAYMENT_TYPE: "artifact_sha256", RELEASE_PAYMENT_TYPE: "artifacts"}
+ARTIFACT_FORMATS = {"source", "binary"}
 PAYMENT_FIELDS = set(SCOPE) | {
     "type", "payment_id", "status", "amount_minor", "currency",
     "generation", "expires_at", "use_limit",
@@ -40,16 +43,28 @@ def positive(value):
     return type(value) is int and 0 < value < 2**63
 
 
+def sha256_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
 def payment_message(receipt):
-    if not isinstance(receipt, dict) or receipt.keys() != PAYMENT_FIELDS:
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("type"), str):
         raise Refused("PAYMENT_FORMAT")
-    if receipt["type"] != PAYMENT_TYPE or receipt["status"] != "settled":
+    artifact_field = ARTIFACT_FIELDS.get(receipt["type"])
+    if (artifact_field is None or receipt.keys() != PAYMENT_FIELDS | {artifact_field}
+            or receipt["status"] != "settled"):
         raise Refused("PAYMENT_FORMAT")
     if not all(identifier(receipt[field]) for field in (*SCOPE, "payment_id", "currency")):
         raise Refused("PAYMENT_FORMAT")
     if not re.fullmatch("[A-Z]{3}", receipt["currency"]):
         raise Refused("PAYMENT_FORMAT")
-    if not re.fullmatch("[0-9a-f]{64}", receipt["artifact_sha256"]):
+    artifacts = receipt[artifact_field]
+    if receipt["type"] == PAYMENT_TYPE:
+        if not sha256_digest(artifacts):
+            raise Refused("PAYMENT_FORMAT")
+    elif (not isinstance(artifacts, dict) or artifacts.keys() != ARTIFACT_FORMATS
+          or not all(sha256_digest(digest) for digest in artifacts.values())
+          or artifacts["source"] == artifacts["binary"]):
         raise Refused("PAYMENT_FORMAT")
     if not all(positive(receipt[field]) for field in ("amount_minor", "generation", "expires_at", "use_limit")):
         raise Refused("PAYMENT_FORMAT")
@@ -196,7 +211,8 @@ class Ledger:
         license_id = receipt["license_id"]
         row = db.execute("SELECT receipt FROM grants WHERE id = ?", (license_id,)).fetchone()
         previous = json.loads(row[0]) if row else None
-        if previous and any(previous[field] != receipt[field] for field in SCOPE):
+        immutable_fields = (*SCOPE, "type", ARTIFACT_FIELDS[receipt["type"]])
+        if previous and any(previous.get(field) != receipt[field] for field in immutable_fields):
             return None, "LICENSE_SCOPE"
         generation = previous["generation"] + 1 if previous else 1
         if receipt["generation"] != generation:
@@ -210,12 +226,16 @@ class Ledger:
         return "renewed", None
 
     @staticmethod
-    def _claim(db, now, license_id, request, artifact, lineage):
+    def _claim(db, now, license_id, request, artifact, lineage, artifact_format):
         row = db.execute("SELECT receipt, remaining FROM grants WHERE id = ?", (license_id,)).fetchone()
         if row is None:
             return None, "UNLICENSED"
         grant, remaining = json.loads(row[0]), row[1]
-        if grant["artifact_sha256"] != artifact or (grant["language_id"], grant["holder"]) not in lineage:
+        if artifact_format is None:
+            expected = grant.get("artifact_sha256")
+        else:
+            expected = grant.get("artifacts", {}).get(artifact_format)
+        if expected != artifact or (grant["language_id"], grant["holder"]) not in lineage:
             return None, "LICENSE_SCOPE"
         if now >= grant["expires_at"]:
             return None, "EXPIRED"
@@ -238,11 +258,12 @@ class Ledger:
             return None, "GENERATION"
         return (now, grant["expires_at"]), None
 
-    def decrypt(self, license_id, request, ciphertext, lineage, key):
-        if not identifier(license_id) or not identifier(request):
+    def decrypt(self, license_id, request, ciphertext, lineage, key, artifact_format=None):
+        if (not identifier(license_id) or not identifier(request)
+                or (artifact_format is not None and artifact_format not in ARTIFACT_FORMATS)):
             raise Refused("REQUEST_FORMAT")
         digest = hashlib.sha256(ciphertext).hexdigest()
-        generation = self._transact(self._claim, license_id, request, digest, lineage)
+        generation = self._transact(self._claim, license_id, request, digest, lineage, artifact_format)
         # The charge is committed before invoking the key service. A failed or
         # interrupted attempt never refunds it or makes its request retryable.
         try:
@@ -281,7 +302,11 @@ def serve(args):
         ciphertext = base64.b64decode(lines[0], validate=True)
         lineage = [tuple(base64.b64decode(field, validate=True).decode("utf-8")
                          for field in line.split(b" ")) for line in lines[1:]]
-        plaintext = ledger.decrypt(argv[1], argv[2], ciphertext, lineage, Path(argv[0]).read_bytes())
+        if len(argv) not in (3, 4):
+            raise Refused("REQUEST_FORMAT")
+        key, license_id, request, *artifact_format = argv
+        plaintext = ledger.decrypt(license_id, request, ciphertext, lineage, Path(key).read_bytes(),
+                                   *artifact_format)
         return base64.b64encode(plaintext).decode("ascii")
     raise Refused("REQUEST_FORMAT")
 
