@@ -3,9 +3,12 @@ set root [file dirname [file dirname [file dirname [file normalize [info script]
 lappend auto_path $root
 package require tclmesh
 
-proc read_bytes {path} {
+proc read_bytes {path {limit -1}} {
     set stream [open $path rb]
-    try {return [read $stream]} finally {close $stream}
+    try {
+        if {$limit >= 0} {return [read $stream $limit]}
+        return [read $stream]
+    } finally {close $stream}
 }
 
 proc stock_snapshot {operation args} {
@@ -23,12 +26,22 @@ proc stock_snapshot {operation args} {
 proc pilot {state operation args} {
     set actor buyer:inventory
     set deployment bizkit-onprem
+    set credentials $state
+    set device {}
+    if {$operation eq "--airgap"} {
+        if {[llength $args] < 5} {
+            error "--airgap requires deployment, credentials directory, RTC device, TPM index and command"
+        }
+        lassign $args deployment credentials rtc index operation
+        set device [list $rtc $index $credentials]
+        set args [lrange $args 5 end]
+    }
     set product inventory-availability
     set action Inventory::availability
     set store [tclmesh store create file [file join $state languages.tcl]]
     tclmesh language use-store $store
     tclmesh license configure [file join $state licenses.sqlite] $deployment \
-        [file join $state payment.pub] [file join $state product.key]
+        [file join $credentials payment.pub] [file join $credentials product.key] $device
     if {![tclmesh store exists $store pilot.language]} {
         if {$operation ne "initialize"} {error "initialize the on-prem language first"}
         set language [tclmesh language instantiate Inventory $actor [list decrypt:$product $action] \
@@ -43,7 +56,7 @@ proc pilot {state operation args} {
         }
         renew {
             if {[llength $args] != 1} {error "renew requires a signed receipt file"}
-            return [tclmesh license renew-receipt [read_bytes [lindex $args 0]]]
+            return [tclmesh license renew-receipt [read_bytes [lindex $args 0] 4097]]
         }
         check {
             if {[llength $args] != 7} {

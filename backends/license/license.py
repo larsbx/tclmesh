@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import closing
+from functools import partial
 import hashlib
 import json
 import os
@@ -14,6 +15,8 @@ import time
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from appliance import ClockUnavailable, HardwareUnavailable, NvAnchor, rtc_seconds
 
 
 PAYMENT_TYPE = "tclmesh.payment.v1"
@@ -59,16 +62,31 @@ def seal(key, plaintext):
 
 
 class Ledger:
-    def __init__(self, path, deployment, clock=None):
+    def __init__(self, path, deployment, clock=None, anchor=None):
         if not identifier(deployment):
             raise Refused("DEPLOYMENT")
         self.uri = Path(path).resolve().as_uri()
         self.deployment = deployment
         self.clock = clock if clock is not None else lambda: int(time.time())
+        self.anchor = anchor
 
     def initialize(self):
         with closing(sqlite3.connect(self.uri + "?mode=rwc", uri=True)) as db, db:
+            if self.anchor is not None:
+                db.execute("PRAGMA synchronous = EXTRA")
+                db.execute("PRAGMA trusted_schema = OFF")
             db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'ledger'").fetchone()
+            if self.anchor is not None and existing:
+                self._check_anchor(db)
+                self._high_water(db)
+                return
+            if self.anchor is None:
+                self._check_anchor(db)
+            else:
+                seed = self.anchor.seed()
+                if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() or self.anchor.read() != seed:
+                    raise Refused("LEDGER_ANCHOR")
             db.execute("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK (id = 1), "
                        "deployment TEXT NOT NULL, high_water INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, "
@@ -78,6 +96,48 @@ class Ledger:
                        "PRIMARY KEY (license, request))")
             db.execute("INSERT OR IGNORE INTO ledger VALUES (1, ?, 0)", (self.deployment,))
             self._high_water(db)
+            if self.anchor is not None:
+                db.execute("CREATE TABLE appliance_seal (id INTEGER PRIMARY KEY CHECK (id = 1), "
+                           "parent BLOB NOT NULL CHECK (length(parent) = 32))")
+                self._advance_anchor(db, seed, self._snapshot(db))
+
+    @staticmethod
+    def _snapshot(db):
+        state = ["tclmesh.appliance.ledger.v1"]
+        for query in (
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name, type",
+            "SELECT id, deployment, high_water FROM ledger ORDER BY id",
+            "SELECT id, receipt, remaining FROM grants ORDER BY id",
+            "SELECT id, receipt FROM payments ORDER BY id",
+            "SELECT license, request FROM uses ORDER BY license, request",
+        ):
+            state.append(db.execute(query).fetchall())
+        return hashlib.sha256(json.dumps(state, separators=(",", ":")).encode("ascii")).digest()
+
+    def _check_anchor(self, db):
+        has_seal = db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'appliance_seal'").fetchone()
+        if self.anchor is None:
+            if has_seal:
+                raise Refused("LEDGER_ANCHOR")
+            return None
+        if not has_seal:
+            raise Refused("LEDGER_ANCHOR")
+        row = db.execute("SELECT parent FROM appliance_seal WHERE id = 1").fetchone()
+        if row is None or not isinstance(row[0], bytes) or len(row[0]) != 32:
+            raise Refused("LEDGER_ANCHOR")
+        digest = self._snapshot(db)
+        current = self.anchor.read()
+        if hashlib.sha256(row[0] + digest).digest() != current:
+            raise Refused("LEDGER_ANCHOR")
+        return current, digest
+
+    def _advance_anchor(self, db, previous, digest):
+        db.execute("INSERT OR REPLACE INTO appliance_seal VALUES (1, ?)", (previous,))
+        # Advance before committing SQLite or returning a result. Interruption
+        # in this window leaves an intentional fail-closed mismatch on restart.
+        self.anchor.extend(digest)
+        if self.anchor.read() != hashlib.sha256(previous + digest).digest():
+            raise Refused("LEDGER_ANCHOR")
 
     def _high_water(self, db):
         row = db.execute("SELECT deployment, high_water FROM ledger WHERE id = 1").fetchone()
@@ -85,17 +145,26 @@ class Ledger:
             raise Refused("DEPLOYMENT")
         return row[1]
 
-    def _transact(self, operation, *args):
+    def _transact(self, operation, *args, observed_at=None):
         with closing(sqlite3.connect(self.uri + "?mode=rw", uri=True)) as db, db:
+            if self.anchor is not None:
+                db.execute("PRAGMA synchronous = EXTRA")
+                db.execute("PRAGMA trusted_schema = OFF")
             db.execute("BEGIN IMMEDIATE")
+            sealed = self._check_anchor(db)
             high_water = self._high_water(db)
-            now = self.clock()
+            now = self.clock() if observed_at is None else observed_at
             if not positive(now) or now < high_water:
                 raise Refused("CLOCK")
             db.execute("UPDATE ledger SET high_water = ? WHERE id = 1", (now,))
             # Refusals also persist time. An observed deadline remains expired
             # after a restart or rollback of the wall clock.
             result, error = operation(db, now, *args)
+            if sealed is not None:
+                previous, old_digest = sealed
+                digest = self._snapshot(db)
+                if digest != old_digest:
+                    self._advance_anchor(db, previous, digest)
         if error is not None:
             raise Refused(error)
         return result
@@ -167,7 +236,7 @@ class Ledger:
             return None, "EXPIRED"
         if generation != grant["generation"]:
             return None, "GENERATION"
-        return None, None
+        return (now, grant["expires_at"]), None
 
     def decrypt(self, license_id, request, ciphertext, lineage, key):
         if not identifier(license_id) or not identifier(request):
@@ -180,25 +249,39 @@ class Ledger:
             plaintext = AESGCM(key).decrypt(ciphertext[:12], ciphertext[12:], PRODUCT_AAD)
         except (InvalidTag, ValueError) as exc:
             raise Refused("DECRYPTION") from exc
-        self._transact(self._release, license_id, generation)
+        observed, deadline = self._transact(self._release, license_id, generation)
+        if self.anchor is not None:
+            now = self.clock()
+            if not positive(now) or now < observed:
+                raise Refused("CLOCK")
+            if now >= deadline:
+                self._transact(self._release, license_id, generation, observed_at=now)
         return plaintext
 
 
 def serve(args):
     command, database, deployment = args[:3]
-    ledger = Ledger(database, deployment)
+    argv = args[3:]
+    if argv[:1] == ["--device"]:
+        if len(argv) < 4:
+            raise Refused("CONFIGURATION")
+        rtc, index, credentials = argv[1:4]
+        ledger = Ledger(database, deployment, partial(rtc_seconds, rtc), NvAnchor(index, credentials))
+        argv = argv[4:]
+    else:
+        ledger = Ledger(database, deployment)
     if command == "init":
         ledger.initialize()
         return "ready"
     lines = sys.stdin.buffer.read().splitlines()
     if command == "renew":
         (message, signature) = (base64.b64decode(line, validate=True) for line in lines)
-        return ledger.renew(message, signature, Path(args[3]).read_bytes())
+        return ledger.renew(message, signature, Path(argv[0]).read_bytes())
     if command == "decrypt":
         ciphertext = base64.b64decode(lines[0], validate=True)
         lineage = [tuple(base64.b64decode(field, validate=True).decode("utf-8")
                          for field in line.split(b" ")) for line in lines[1:]]
-        plaintext = ledger.decrypt(args[4], args[5], ciphertext, lineage, Path(args[3]).read_bytes())
+        plaintext = ledger.decrypt(argv[1], argv[2], ciphertext, lineage, Path(argv[0]).read_bytes())
         return base64.b64encode(plaintext).decode("ascii")
     raise Refused("REQUEST_FORMAT")
 
@@ -216,5 +299,9 @@ if __name__ == "__main__":
             print("ok " + serve(sys.argv[1:]))
         except Refused as exc:
             print("error " + str(exc))
+        except HardwareUnavailable:
+            print("error LEDGER_ANCHOR")
+        except ClockUnavailable:
+            print("error CLOCK")
         except (ValueError, OSError, sqlite3.Error, IndexError):
             print("error SERVICE_UNAVAILABLE")
