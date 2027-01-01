@@ -92,3 +92,19 @@ Lean proves the lifecycle over an abstract durable ledger and authenticated
 scope and payment predicates. Quint replays use, expiry, rollback, crash and
 renewal. The integration suite drives real ciphertext, signatures and SQLite
 through the Tcl entry point and tests concurrent claims separately.
+
+## School assessment grants
+
+A trusted school host may issue a separately signed `tclmesh.assessment.v1`
+grant. The canonical JSON contains exactly `type`, `deployment`,
+`license_id`, `language_id`, `holder`, `artifact_sha256` and `expires_at`.
+The installed grant carries one use, an exclusive UTC deadline, and no
+renewal. Its exact replay acknowledges issuance without replenishing a use.
+Payment receipts and assessment grants use separate issuance and decrypt
+commands. Configure an independent school verification key and deployment.
+
+The trusted license driver accepts `issue-assessment` with the same stdin
+framing as `renew`, and `decrypt-assessment` with the single-artifact
+`decrypt` framing. Authenticate the live holder before invoking the driver.
+The school host decides which staff can issue a grant and how a live
+assessment session closes. The driver binds and consumes the encrypted form.
